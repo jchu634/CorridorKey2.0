@@ -13,7 +13,8 @@ from their original publishers.
 - Publisher: NVIDIA Corporation
 - Source: https://huggingface.co/nvidia/C-RADIOv4-SO400M
 - License: [NVIDIA Open Model License](https://developer.download.nvidia.com/licenses/nvidia-open-model-license-agreement-june-2024.pdf)
-- Use: frozen visual feature extractor, downloaded to `vfms/cradio/`
+- Use: frozen visual feature extractor. The upstream submodule is at
+  `third_party/C-RADIOv4-SO400M`. The snapshot fallback is under `vfms/cradio/`.
 
 Licensed by NVIDIA Corporation under the NVIDIA Open Model License.
 

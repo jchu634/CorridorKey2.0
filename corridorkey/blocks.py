@@ -782,7 +782,8 @@ def _sdpa_with_region_ids(
             is_causal=False,
         )
         out_nlhd[win_idx[:, None], token_idx[None, :]] = attn.permute(0, 2, 1, 3)
-    return out
+    # Return through the updated view so ONNX can trace the indexed writes.
+    return out_nlhd.permute(0, 2, 1, 3)
 
 
 @lru_cache(maxsize=512)
@@ -923,7 +924,7 @@ def _sdpa_with_region_groups(
             is_causal=False,
         )
         out_nlhd[win_idx[:, None], token_idx[None, :]] = attn.permute(0, 2, 1, 3)
-    return out
+    return out_nlhd.permute(0, 2, 1, 3)
 
 
 # ---------------------------------------------------------------------------

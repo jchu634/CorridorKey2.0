@@ -52,6 +52,11 @@ def main():
     ap.add_argument("--weights", default=None,
                     help="Runtime checkpoint (.safetensors or legacy .pt). "
                          "Defaults to weights/corridorkey_v2.safetensors.")
+    ap.add_argument("--onnx_bundle", type=Path, help="Directory created by export_onnx.py.")
+    ap.add_argument("--onnx_backend", choices=("migraphx", "cpu"), default="migraphx",
+                    help="ONNX execution backend. CPU is available for comparison.")
+    ap.add_argument("--migraphx_bin", type=Path, help="Directory containing migraphx_c.dll.")
+    ap.add_argument("--rocm_bin", type=Path, help="Native Windows TheRock ROCm bin directory.")
     ap.add_argument("--hint_first_frame", default=None,
                     help="Optional matte image/dir; first frame only.")
     ap.add_argument("--hint_video", default=None,
@@ -117,11 +122,16 @@ def main():
                     default=2048)
     args = ap.parse_args()
 
-    if not torch.cuda.is_available():
-        raise RuntimeError("CorridorKey v2 runtime requires a CUDA GPU.")
+    use_onnx = args.onnx_bundle is not None
+    if use_onnx:
+        if args.weights is not None or args.low_vram or args.stage2_batch != 1:
+            ap.error("ONNX uses weights from the bundle, staged inference, and --stage2_batch 1.")
+        if args.onnx_backend == "migraphx" and not (args.migraphx_bin and args.rocm_bin):
+            ap.error("MIGraphX requires --migraphx_bin and --rocm_bin.")
+    elif not torch.cuda.is_available():
+        raise RuntimeError("CorridorKey's PyTorch runtime requires a GPU visible to torch.cuda.")
     require_ffmpeg(args.ffmpeg_bin)
     package_root = Path(__file__).resolve().parent
-    paths = RuntimePaths.from_package(package_root, args.weights)
     writer_cfg = WriterConfig(
         ffmpeg_bin=args.ffmpeg_bin,
         codec=args.ffmpeg_codec,
@@ -132,7 +142,7 @@ def main():
         threads=args.ffmpeg_threads,
     )
     # With no explicit memory settings, pick them per clip from free GPU memory.
-    auto_vram = args.hann_chunk is None and args.hann_stride is None and not args.low_vram
+    auto_vram = not use_onnx and args.hann_chunk is None and args.hann_stride is None and not args.low_vram
     hann_chunk = args.hann_chunk if args.hann_chunk is not None else 80
     hann_stride = args.hann_stride if args.hann_stride is not None else max(1, hann_chunk // 2)
     infer_cfg = InferenceConfig(
@@ -166,16 +176,34 @@ def main():
         output_format=args.output_format,
         exr_dtype=args.exr_dtype,
     )
-    model = load_model(paths, device="cuda")
-    run_inference(
-        model,
-        args.input,
-        args.output_dir,
-        infer_cfg,
-        writer_cfg,
+    hints = dict(
         initial_hint_path=args.hint_first_frame,
         hint_video_path=args.hint_video,
     )
+    if use_onnx:
+        from corridorkey.onnx_model import OnnxModel
+
+        torch.set_num_threads(min(8, torch.get_num_threads()))
+        model = OnnxModel(args.onnx_bundle, args.onnx_backend, args.migraphx_bin, args.rocm_bin)
+        if args.hann_chunk is None:
+            infer_cfg.hann_chunk = model.frames
+            if args.hann_stride is None:
+                infer_cfg.hann_stride = max(1, model.frames // 2)
+        try:
+            infer_cfg.temp_dir.mkdir(parents=True, exist_ok=True)
+            # Windows may keep a failed graph call's memory maps open until
+            # its traceback is released. Preserve the original error.
+            with tempfile.TemporaryDirectory(dir=infer_cfg.temp_dir,
+                                             ignore_cleanup_errors=True) as temp:
+                infer_cfg.temp_dir = Path(temp)
+                run_inference(model, args.input, args.output_dir, infer_cfg, writer_cfg,
+                              onnx=True, **hints)
+        finally:
+            model.close()
+    else:
+        paths = RuntimePaths.from_package(package_root, args.weights)
+        model = load_model(paths, device="cuda")
+        run_inference(model, args.input, args.output_dir, infer_cfg, writer_cfg, **hints)
 
 
 if __name__ == "__main__":

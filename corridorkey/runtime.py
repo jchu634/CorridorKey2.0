@@ -70,6 +70,9 @@ class RuntimePaths:
     def from_package(cls, package_root: str | os.PathLike,
                      weights: str | os.PathLike | None = None):
         root = Path(package_root).resolve()
+        cradio_dir = root / "third_party/C-RADIOv4-SO400M"
+        if not (cradio_dir / "hf_model.py").is_file():
+            cradio_dir = root / "vfms/cradio/C-RADIOv4-SO400M"
         return cls(
             package_root=root,
             weights=cls._resolve_user_or_package_path(
@@ -78,7 +81,7 @@ class RuntimePaths:
                 root / cls._prefer_safetensors(root, "weights/foundation_stats")).resolve(),
             rvm_ckpt=(root / "vfms/rvm/pretrain_rvm_small16_256_204031069.npz").resolve(),
             moge_checkpoint=(root / "vfms/moge/model.pt").resolve(),
-            cradio_dir=(root / "vfms/cradio/C-RADIOv4-SO400M").resolve(),
+            cradio_dir=cradio_dir.resolve(),
         )
 
     def validate(self) -> None:
@@ -93,6 +96,11 @@ class RuntimePaths:
             raise FileNotFoundError(
                 "missing runtime asset(s): " + ", ".join(str(p) for p in missing)
                 + "\nRun `python scripts/download_weights.py` to fetch them.")
+        cradio_weights = self.cradio_dir / "model.safetensors"
+        if not cradio_weights.is_file() or cradio_weights.stat().st_size < 1024:
+            raise FileNotFoundError(
+                f"C-RADIO weights are missing or a Git LFS pointer: {cradio_weights}\n"
+                "Run `python scripts/download_weights.py` to fetch them.")
 
 
 @dataclass
@@ -301,13 +309,12 @@ def _next_or_none(iterator):
 
 @torch.no_grad()
 def precompute_rvm_to_memmap(model, source, meta, rvm_path: Path,
-                             *, chunk: int, reader_kind: str):
+                             *, chunk: int, reader_kind: str, device):
     assert model.foundations.rvm is not None
-    device = next(model.foundations.rvm.parameters()).device
     T_all = int(meta["num_frames"])
     H, W = meta["shape_hw"]
     H_e, W_e = H // 4, W // 4
-    D = model.foundations.rvm.embed_dim
+    D = model.foundations.rvm_dim
     h_e, w_e = H_e // 16, W_e // 16
     print(f"    RVM continuous prepass: T={T_all}, chunk={chunk}, "
           f"input={W_e}x{H_e}, grid={w_e}x{h_e}")
@@ -334,7 +341,7 @@ def precompute_rvm_to_memmap(model, source, meta, rvm_path: Path,
                 rgb.reshape(Tc, 3, H, W), size=(H_e, W_e),
                 mode="bilinear", align_corners=False,
             ).reshape(1, Tc, 3, H_e, W_e).clamp(0.0, 1.0)
-            with torch.autocast("cuda", dtype=torch.bfloat16):
+            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
                 feats, state = model.foundations.rvm(rgb_rvm, state=state)
             feats_cpu = (feats.float().cpu() - mean) / std
             out[t0:t0 + Tc] = feats_cpu[0].numpy().astype(np.float16)
@@ -346,8 +353,7 @@ def precompute_rvm_to_memmap(model, source, meta, rvm_path: Path,
 
 @torch.no_grad()
 def precompute_foundations_to_memmap(model, source, meta, prefix: Path,
-                                     *, chunk: int, reader_kind: str):
-    device = next(model.foundations.parameters()).device
+                                     *, chunk: int, reader_kind: str, device):
     T_all = int(meta["num_frames"])
     H, W = meta["shape_hw"]
     h64, w64 = H // 64, W // 64
@@ -383,7 +389,7 @@ def precompute_foundations_to_memmap(model, source, meta, prefix: Path,
             Tc = display.shape[0]
             rgb = display.unsqueeze(0).to(device, non_blocking=True)
             rgb_radio, rgb_moge = _build_foundation_inputs(rgb)
-            with torch.autocast("cuda", dtype=torch.bfloat16):
+            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
                 ff = model.foundations(
                     rgb_cradio=rgb_radio.reshape(Tc, 3, *rgb_radio.shape[-2:]),
                     rgb_moge=rgb_moge.reshape(Tc, 3, *rgb_moge.shape[-2:]),
@@ -430,8 +436,7 @@ def hann_stage1_stream(model, source, meta, *, reader_cls, reader_kind: str,
                        foundation_paths,
                        carry_hint_from_aux: bool,
                        carry_hint_quality: float,
-                       on_baton_frames):
-    device = next(model.stage1.parameters()).device
+                       on_baton_frames, device):
     T_all = int(meta["num_frames"])
     H, W = meta["shape_hw"]
     d_16 = model.stage1.d_16
@@ -449,7 +454,7 @@ def hann_stage1_stream(model, source, meta, *, reader_cls, reader_kind: str,
 
     rvm_map = None
     if rvm_path is not None:
-        D = model.foundations.rvm.embed_dim
+        D = model.foundations.rvm_dim
         rvm_map = np.memmap(rvm_path, dtype=np.float16, mode="r",
                             shape=(T_all, D, H // 64, W // 64))
     cradio_map = moge_map = None
@@ -528,7 +533,7 @@ def hann_stage1_stream(model, source, meta, *, reader_cls, reader_kind: str,
             if rvm_map is not None:
                 rvm_feat = torch.from_numpy(np.asarray(rvm_map[t0:t1]).copy())
                 rvm_feat = rvm_feat.unsqueeze(0).to(device, non_blocking=True).float()
-            with torch.autocast("cuda", dtype=torch.bfloat16):
+            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
                 s1 = model.stage1(
                     rgb_c, hint_c, moge_feat, cradio_feat=cradio_feat,
                     rvm_feat=rvm_feat, t_stride=1.0,
@@ -565,7 +570,8 @@ def hann_stage1_stream(model, source, meta, *, reader_cls, reader_kind: str,
             del model_chunk, display_chunk, review_chunk
             flush_before(next_start)
             print(f"      window {i + 1}/{len(starts)} [{t0}:{t1}]", flush=True)
-        torch.cuda.synchronize()
+        if device.type == "cuda":
+            torch.cuda.synchronize()
         flush_before(T_all + 1)
     finally:
         reader.close()
@@ -732,7 +738,7 @@ def _render_predictions_torch(meta: dict, outputs: set[str],
 
 def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
                   writer_cfg: WriterConfig, *, initial_hint_path: str | None,
-                  hint_video_path: str | None):
+                  hint_video_path: str | None, onnx: bool = False):
     input_path = str(input_path)
     output_dir = str(output_dir)
     cfg.temp_dir.mkdir(parents=True, exist_ok=True)
@@ -762,6 +768,9 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
             linear_contrast_pivot=cfg.linear_contrast_pivot)
     T_all = int(meta["num_frames"])
     H, W = meta["shape_hw"]
+    if onnx:
+        model.validate_clip((H, W), T_all, cfg.hann_chunk, cfg.hann_stride)
+    device = torch.device("cpu" if onnx else "cuda")
     if cfg.auto_vram:
         apply_auto_vram(cfg, (H, W), T_all)
     H_out, W_out = meta["output_hw"]
@@ -811,6 +820,8 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
                 sf.write(f"FPS: {fps}\n")
                 sf.write(f"Outputs: {', '.join(sorted(cfg.outputs))}\n")
                 sf.write(f"Output Format: {cfg.output_format}\n")
+                if onnx:
+                    sf.write(f"ONNX backend: {model.backend}\n")
                 if cfg.output_format == "exr":
                     sf.write(f"EXR Pixel Type: {cfg.exr_dtype}\n")
                 sf.write(f"Hint First Frame: {initial_hint_path}\n")
@@ -838,7 +849,8 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
             load_initial_hint_frame(initial_hint_path, meta)
             if none_path(initial_hint_path) is not None else None
         )
-        _phase1_setup(model, stage1_on_gpu=not cfg.low_vram)
+        if not onnx:
+            _phase1_setup(model, stage1_on_gpu=not cfg.low_vram)
         if cfg.low_vram:
             configure_low_vram_inference(model, cfg)
         rvm_path = cfg.temp_dir / f"{clip_name}_rvm_feat.f16"
@@ -853,20 +865,23 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
             precompute_rvm_to_memmap(
                 model, input_path, meta, rvm_path,
                 chunk=max(1, min(int(cfg.hann_chunk), 8)),
-                reader_kind=reader_kind)
+                reader_kind=reader_kind, device=device)
             rvm_feat_path = rvm_path
         else:
             rvm_feat_path = None
         foundation_paths = None
-        if cfg.low_vram:
+        if cfg.low_vram or onnx:
             foundation_paths = precompute_foundations_to_memmap(
                 model, input_path, meta, foundation_prefix,
                 chunk=max(1, int(cfg.low_vram_foundation_chunk)),
-                reader_kind=reader_kind)
-            model.foundations.cpu()
-            model.stage2.cpu()
-            model.stage1.cuda()
-            torch.cuda.empty_cache()
+                reader_kind=reader_kind, device=device)
+            if onnx:
+                model.release_foundations()
+            else:
+                model.foundations.cpu()
+                model.stage2.cpu()
+                model.stage1.cuda()
+                torch.cuda.empty_cache()
         else:
             model.stage2.cuda()
             model.stage2.eval()
@@ -875,7 +890,6 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
         stage2_batch = max(1, int(cfg.stage2_batch))
 
         def write_prediction_batches(items):
-            device = next(model.stage2.parameters()).device
             for offset in range(0, len(items), stage2_batch):
                 sub = items[offset:offset + stage2_batch]
                 rgb_t = torch.stack([item[2] for item in sub], dim=0)
@@ -883,7 +897,9 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
                 baton_np = np.stack([item[1] for item in sub], axis=0)
                 baton_t = torch.from_numpy(baton_np).unsqueeze(0)
                 baton_t = baton_t.to(device, non_blocking=True).float()
-                with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
+                with torch.inference_mode(), torch.autocast(
+                    "cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"
+                ):
                     logits = model.stage2(rgb_t, baton_t)
                     if isinstance(logits, tuple):
                         logits = logits[0]
@@ -904,10 +920,14 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
             rvm_path=rvm_feat_path, foundation_paths=foundation_paths,
             carry_hint_from_aux=cfg.carry_hint,
             carry_hint_quality=cfg.carry_hint_quality,
-            on_baton_frames=None if cfg.low_vram else write_prediction_batches)
+            on_baton_frames=None if cfg.low_vram or onnx else write_prediction_batches,
+            device=device)
 
-        if cfg.low_vram:
-            _phase2_setup(model)
+        if cfg.low_vram or onnx:
+            if onnx:
+                model.stage1.close()
+            else:
+                _phase2_setup(model)
             baton = np.memmap(
                 baton_path, dtype=np.float16, mode="r",
                 shape=(T_all, model.stage1.d_16, H // 16, W // 16))
@@ -928,10 +948,11 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
     finally:
         for writer in writers.values():
             writer.release()
-        safe_remove(cfg.temp_dir / f"{raw_clip_name(input_path)}_rvm_feat.f16")
-        safe_remove(cfg.temp_dir / f"{raw_clip_name(input_path)}_baton.f16")
-        safe_remove(cfg.temp_dir / f"{raw_clip_name(input_path)}_foundation_cradio.f32")
-        safe_remove(cfg.temp_dir / f"{raw_clip_name(input_path)}_foundation_moge.f32")
-        torch.cuda.empty_cache()
+        if not onnx:
+            safe_remove(cfg.temp_dir / f"{clip_name}_rvm_feat.f16")
+            safe_remove(cfg.temp_dir / f"{clip_name}_baton.f16")
+            safe_remove(cfg.temp_dir / f"{clip_name}_foundation_cradio.f32")
+            safe_remove(cfg.temp_dir / f"{clip_name}_foundation_moge.f32")
+            torch.cuda.empty_cache()
     print(f"  wrote {len(writers)} output video(s) for {clip_name} "
           f"({T_all} frames @ {W_out}x{H_out})")

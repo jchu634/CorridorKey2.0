@@ -47,10 +47,9 @@ def build_moge_vitb(device='cuda', checkpoint='Ruicheng/moge-2-vitb-normal'):
 def _load_local_cradio_so400m(repo_path: Path):
     """Load bundled C-RADIO remote-code files without HF dynamic-module cache.
 
-    The exported runtime ships a full local HuggingFace snapshot. Loading the
-    class directly avoids any dependency on the user's global
-    ~/.cache/huggingface/modules state while still using the official C-RADIO
-    implementation and safetensors weights from the snapshot.
+    Load the official C-RADIO implementation and safetensors weights from the
+    submodule or local Hugging Face snapshot. The direct import keeps loading
+    independent of the global Hugging Face module cache.
     """
     hf_model_path = repo_path / "hf_model.py"
     if not hf_model_path.is_file():

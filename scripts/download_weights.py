@@ -9,8 +9,9 @@ at pinned revisions, under their own licenses (see THIRD_PARTY_NOTICES.md):
 - MoGe-2 ViT-B      (Microsoft, MIT)
 - RVM small         (Google DeepMind, CC-BY 4.0)
 
-Files land in `weights/` and `vfms/` under the package root, which is where
-the runtime looks for them. Re-running skips anything already present.
+Files land in `weights/` and `vfms/` under the package root. If the C-RADIO
+submodule is initialized, its model weights are fetched into that checkout.
+Re-running skips anything already present.
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ import argparse
 import base64
 import hashlib
 import shutil
+import subprocess
 import urllib.request
 from pathlib import Path
 
@@ -53,6 +55,18 @@ def download_corridorkey(root: Path, repo: str, revision: str | None) -> None:
 
 
 def download_cradio(root: Path) -> None:
+    submodule = root / "third_party/C-RADIOv4-SO400M"
+    if (submodule / "hf_model.py").is_file():
+        weights = submodule / "model.safetensors"
+        if not weights.is_file() or weights.stat().st_size < 1024:
+            subprocess.run([
+                "git", "-C", str(submodule), "lfs", "pull",
+                "--include=model.safetensors", "--exclude=",
+            ], check=True)
+            if not weights.is_file() or weights.stat().st_size < 1024:
+                raise RuntimeError(f"Git LFS did not materialize {weights}")
+        print(f"[c-radio] using submodule at {submodule}")
+        return
     print(f"[c-radio] {CRADIO_REPO}@{CRADIO_REVISION[:7]}")
     snapshot_download(
         CRADIO_REPO, revision=CRADIO_REVISION,
