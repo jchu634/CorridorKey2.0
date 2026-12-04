@@ -38,7 +38,8 @@ def wrap_dinov2_attention_with_sdpa(module: nn.Module):
     return module
 
 
-def sync_ddp_hook(state, bucket: torch.distributed.GradBucket) -> torch.futures.Future[torch.Tensor]:
+# Some ROCm PyTorch builds omit torch.distributed, including GradBucket.
+def sync_ddp_hook(state, bucket: "torch.distributed.GradBucket") -> torch.futures.Future[torch.Tensor]:
     group_to_use = torch.distributed.group.WORLD
     world_size = group_to_use.size()
     grad = bucket.buffer()

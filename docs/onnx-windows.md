@@ -51,4 +51,28 @@ On the tested Windows stack, the MIOpen setting avoids an assembly linker failur
 
 MIGraphX compiles each graph for the GPU when that graph is first used in a process. Allow several minutes for compilation. `--onnx_backend cpu` runs the same bundle with CPU ONNX Runtime and needs neither DLL path.
 
-Export the bundle for the clip's **padded model height and width**. Apply `--model_scale` first if using it, then round each model dimension up to the next multiple of 128. For example, a native 1920×1080 clip uses `--height 1152 --width 1920`. The exported frame count is the exact stage 1 Hann window length and becomes the default `--hann_chunk`. A clip shorter than the exported window needs a bundle with its actual frame count. Different window lengths can change matte predictions. Stage 2 processes one frame per call.
+## Export for your footage and compare with PyTorch ROCm
+
+The 256×128 example is a smoke test. Downscaling a wide shot to that size can erase small performers from the matte. Use the original plate and pass it as `--input` to derive the bundle's padded dimensions. A 1920×1080 plate exports at 1920×1152 and renders back to 1920×1080.
+
+```powershell
+$clip = 'test/Stuntwors_C_Key_footage_003.mov'
+$bundle = 'weights/onnx-stuntwors-1152x1920-t2'
+& $python export_onnx.py --input $clip --frames 2 --output $bundle --verify
+& $python infer.py --input $clip --output_dir out-onnx-cpu --onnx_bundle $bundle `
+  --onnx_backend cpu --hann_stride 1 --outputs alpha checker
+```
+
+For an independent reference, install [AMD's ROCm build of PyTorch](https://rocm.docs.amd.com/projects/radeon-ryzen/en/latest/docs/install/installryz/windows/install-pytorch.html) and the repository requirements in a separate environment. Set `$rocmPython` to that environment's Python. Use the same clip, Hann window and stride, and any hint flags on both runs.
+
+```powershell
+$env:MIOPEN_DEBUG_GCN_ASM_KERNELS = '0'
+$env:MIOPEN_FIND_MODE = 'FAST'
+& $rocmPython infer.py --device rocm --input $clip --output_dir out-pytorch-rocm `
+  --hann_chunk 2 --hann_stride 1 --low_vram --low_vram_foundation_chunk 1 `
+  --outputs alpha checker
+```
+
+`--device rocm` checks for a HIP build of PyTorch and defaults to FP32 for comparison with the exported graphs. The run loads the checkpoint directly.
+
+The exported frame count is the exact stage 1 Hann window length and becomes the default `--hann_chunk`. When the source clip is shorter than `--frames`, `--input` caps the export to the clip length. If inference selects a shorter excerpt with `--num_frames`, export a window no longer than that excerpt. Stage 2 processes one frame per call.

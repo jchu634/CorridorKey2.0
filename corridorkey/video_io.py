@@ -296,9 +296,42 @@ def probe_frame_dir_meta(frame_dir: str, *, num_frames: int,
     return meta
 
 
+_U8_SRGB_BF16_LUT: np.ndarray | None = None
+_U8_ASINH_BF16_LUT: np.ndarray | None = None
+
+
+def _get_u8_bf16_luts() -> tuple[np.ndarray, np.ndarray]:
+    global _U8_SRGB_BF16_LUT, _U8_ASINH_BF16_LUT
+    if _U8_SRGB_BF16_LUT is None:
+        vals = np.arange(256, dtype=np.float32) / 255.0
+        lin = cu.srgb_to_linear(vals).astype(np.float32)
+        asinh = cu.linear_to_asinh(lin).astype(np.float32)
+        _U8_SRGB_BF16_LUT = (
+            torch.from_numpy(vals).to(torch.bfloat16).view(torch.uint16).numpy().copy()
+        )
+        _U8_ASINH_BF16_LUT = (
+            torch.from_numpy(asinh).to(torch.bfloat16).view(torch.uint16).numpy().copy()
+        )
+    return _U8_SRGB_BF16_LUT, _U8_ASINH_BF16_LUT
+
+
 def preprocess_video_frame_views(frame_bgr, meta: dict, *, need_model: bool):
     h_out, w_out = meta["shape_hw"]
     h_model, w_model = meta["model_native_hw"]
+    if (
+        frame_bgr.dtype == np.uint8
+        and frame_bgr.shape[:2] == (h_model, w_model)
+        and not has_linear_adjust(meta)
+    ):
+        rgb_u8 = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+        rgb_u8, _ = center_pad_to_shape(rgb_u8, h_out, w_out)
+        lut_srgb, lut_asinh = _get_u8_bf16_luts()
+        rgb_chw = np.ascontiguousarray(rgb_u8.transpose(2, 0, 1))
+        review = torch.from_numpy(lut_srgb[rgb_chw]).view(torch.bfloat16)
+        if not need_model:
+            return None, review, review
+        model_t = torch.from_numpy(lut_asinh[rgb_chw]).view(torch.bfloat16)
+        return model_t, review, review
     frame = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
     frame = resize_hwc_lanczos(frame, (h_model, w_model))
     frame, _ = center_pad_to_shape(frame, h_out, w_out)
@@ -710,8 +743,8 @@ class ExrSequenceWriter:
     """
 
     def __init__(self, dir_path: str, fps: float, size: tuple[int, int], *,
-                 channels: int = 3, dtype: str = "half", maxsize: int = 2,
-                 frame_name: str = "frame"):
+                 channels: int = 3, dtype: str = "half", maxsize: int = 8,
+                 frame_name: str = "frame", num_workers: int | None = None):
         if dtype not in ("half", "float"):
             raise ValueError(f"exr dtype must be 'half' or 'float', got {dtype!r}")
         self.dir_path = str(dir_path)
@@ -728,10 +761,15 @@ class ExrSequenceWriter:
         ]
         os.makedirs(self.dir_path, exist_ok=True)
         self.frame_idx = 0
-        self.q = queue.Queue(maxsize=maxsize)
+        self.num_workers = max(1, int(num_workers or min(8, os.cpu_count() or 4)))
+        self.q = queue.Queue(maxsize=max(maxsize, self.num_workers))
         self.err = None
-        self.thread = threading.Thread(target=self._worker, daemon=True)
-        self.thread.start()
+        self.threads = [
+            threading.Thread(target=self._worker, daemon=True)
+            for _ in range(self.num_workers)
+        ]
+        for t in self.threads:
+            t.start()
 
     def _worker(self):
         try:
@@ -740,18 +778,17 @@ class ExrSequenceWriter:
                 if item is None:
                     self.q.task_done()
                     return
-                idx0, arr = item
+                idx, frame = item
                 if self.clamp_half:
                     # float16 overflows to inf above 65504; keep half EXRs finite
-                    arr = np.clip(arr, -65504.0, 65504.0)
-                for j in range(arr.shape[0]):
-                    out_path = os.path.join(
-                        self.dir_path, f"{self.frame_name}_{idx0 + j:06d}.exr")
-                    frame = np.ascontiguousarray(arr[j])
-                    if frame.shape[-1] == 1:
-                        frame = frame[..., 0]
-                    if not cv2.imwrite(out_path, frame, self.imwrite_params):
-                        raise RuntimeError(f"cv2.imwrite failed: {out_path}")
+                    frame = np.clip(frame, -65504.0, 65504.0)
+                out_path = os.path.join(
+                    self.dir_path, f"{self.frame_name}_{idx:06d}.exr")
+                frame = np.ascontiguousarray(frame)
+                if frame.shape[-1] == 1:
+                    frame = frame[..., 0]
+                if not cv2.imwrite(out_path, frame, self.imwrite_params):
+                    raise RuntimeError(f"cv2.imwrite failed: {out_path}")
                 self.q.task_done()
         except Exception as exc:
             self.err = exc
@@ -766,15 +803,18 @@ class ExrSequenceWriter:
                 f"{self.channels} channels, got {arr.shape}")
         if arr.dtype != np.float32:
             raise ValueError(f"expected float32 frames, got {arr.dtype}")
-        self.q.put((self.frame_idx, arr))
-        self.frame_idx += arr.shape[0]
+        for j in range(arr.shape[0]):
+            self.q.put((self.frame_idx, arr[j]))
+            self.frame_idx += 1
 
     def write(self, frame: np.ndarray):
         self.write_many(frame[None])
 
     def release(self):
-        self.q.put(None)
-        self.thread.join()
+        for _ in self.threads:
+            self.q.put(None)
+        for t in self.threads:
+            t.join()
         if self.err is not None:
             raise self.err
 

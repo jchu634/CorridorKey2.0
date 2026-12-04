@@ -7,6 +7,8 @@ import tempfile
 
 os.environ["HF_HUB_OFFLINE"] = "1"
 os.environ["TRANSFORMERS_OFFLINE"] = "1"
+os.environ.setdefault("TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL", "1")
+os.environ.setdefault("MIOPEN_FIND_MODE", "FAST")
 
 from pathlib import Path
 
@@ -53,8 +55,12 @@ def main():
                     help="Runtime checkpoint (.safetensors or legacy .pt). "
                          "Defaults to weights/corridorkey_v2.safetensors.")
     ap.add_argument("--onnx_bundle", type=Path, help="Directory created by export_onnx.py.")
-    ap.add_argument("--onnx_backend", choices=("migraphx", "cpu"), default="migraphx",
-                    help="ONNX execution backend. CPU is available for comparison.")
+    ap.add_argument("--device", choices=("auto", "rocm", "npu"), default="auto",
+                    help="PyTorch runtime device. Use rocm for AMD HIP GPU or npu for AMD XDNA2 NPU.")
+    ap.add_argument("--pytorch_precision", choices=("bf16", "fp32"),
+                    help="PyTorch compute precision. Defaults to BF16 on CUDA, ROCm, and NPU.")
+    ap.add_argument("--onnx_backend", choices=("migraphx", "cpu", "iron"), default="migraphx",
+                    help="ONNX execution backend. Defaults to migraphx with an ONNX bundle.")
     ap.add_argument("--migraphx_bin", type=Path, help="Directory containing migraphx_c.dll.")
     ap.add_argument("--rocm_bin", type=Path, help="Native Windows TheRock ROCm bin directory.")
     ap.add_argument("--hint_first_frame", default=None,
@@ -123,13 +129,23 @@ def main():
     args = ap.parse_args()
 
     use_onnx = args.onnx_bundle is not None
+    use_npu = (args.device == "npu")
     if use_onnx:
+        if args.device != "auto" or args.pytorch_precision is not None:
+            ap.error("--device and --pytorch_precision apply to checkpoint inference.")
         if args.weights is not None or args.low_vram or args.stage2_batch != 1:
             ap.error("ONNX uses weights from the bundle, staged inference, and --stage2_batch 1.")
         if args.onnx_backend == "migraphx" and not (args.migraphx_bin and args.rocm_bin):
             ap.error("MIGraphX requires --migraphx_bin and --rocm_bin.")
+    elif args.onnx_backend == "iron":
+        ap.error("IRON ONNX requires --onnx_bundle (or use --device npu for native NPU inference).")
+    elif use_npu:
+        pass
+    elif args.device == "rocm" and not torch.version.hip:
+        ap.error("--device rocm requires a ROCm build of PyTorch.")
     elif not torch.cuda.is_available():
-        raise RuntimeError("CorridorKey's PyTorch runtime requires a GPU visible to torch.cuda.")
+        raise RuntimeError("CorridorKey's PyTorch runtime requires a GPU visible to torch.cuda (or pass --device npu).")
+    precision = args.pytorch_precision or "bf16"
     require_ffmpeg(args.ffmpeg_bin)
     package_root = Path(__file__).resolve().parent
     writer_cfg = WriterConfig(
@@ -142,8 +158,9 @@ def main():
         threads=args.ffmpeg_threads,
     )
     # With no explicit memory settings, pick them per clip from free GPU memory.
-    auto_vram = not use_onnx and args.hann_chunk is None and args.hann_stride is None and not args.low_vram
-    hann_chunk = args.hann_chunk if args.hann_chunk is not None else 80
+    auto_vram = (not use_onnx and not use_npu and args.hann_chunk is None
+                 and args.hann_stride is None and not args.low_vram)
+    hann_chunk = args.hann_chunk if args.hann_chunk is not None else (8 if use_npu else 80)
     hann_stride = args.hann_stride if args.hann_stride is not None else max(1, hann_chunk // 2)
     infer_cfg = InferenceConfig(
         hann_chunk=hann_chunk,
@@ -157,6 +174,7 @@ def main():
         start_mode=args.start_mode,
         seed=args.seed,
         low_vram=args.low_vram,
+        pytorch_precision=precision,
         low_vram_foundation_chunk=args.low_vram_foundation_chunk,
         low_vram_mlp_chunk_tokens=args.low_vram_mlp_chunk_tokens,
         low_vram_enc_frame_chunk=args.low_vram_enc_frame_chunk,
@@ -200,10 +218,29 @@ def main():
                               onnx=True, **hints)
         finally:
             model.close()
+    elif use_npu:
+        from corridorkey.npu_accelerate import accelerate_model_for_npu
+
+        paths = RuntimePaths.from_package(package_root, args.weights)
+        print("AMD XDNA2 NPU native runtime (ATB BFP16 GEMM + FlashAttention v4 + AVX-512)", flush=True)
+        model = load_model(paths, device="cpu")
+        npu_rt = accelerate_model_for_npu(model, warmup=True)
+        run_inference(model, args.input, args.output_dir, infer_cfg, writer_cfg,
+                      npu=True, npu_rt=npu_rt, **hints)
     else:
         paths = RuntimePaths.from_package(package_root, args.weights)
-        model = load_model(paths, device="cuda")
-        run_inference(model, args.input, args.output_dir, infer_cfg, writer_cfg, **hints)
+        print(f"PyTorch {'ROCm ' + torch.version.hip if torch.version.hip else 'CUDA'} "
+              f"on {torch.cuda.get_device_name()} ({precision.upper()})", flush=True)
+        load_dev = "cpu" if (torch.version.hip and args.low_vram) else "cuda"
+        model = load_model(paths, device=load_dev)
+        rocm_rt = None
+        if torch.version.hip:
+            from corridorkey.rocm_accelerate import accelerate_model_for_rocm
+            rocm_rt = accelerate_model_for_rocm(
+                model, precision=precision, low_vram=infer_cfg.low_vram,
+            )
+        run_inference(model, args.input, args.output_dir, infer_cfg, writer_cfg,
+                      rocm_rt=rocm_rt, **hints)
 
 
 if __name__ == "__main__":

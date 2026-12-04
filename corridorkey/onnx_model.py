@@ -10,11 +10,12 @@ from .migraphx import Migraphx, MigraphxSession
 
 
 class Graph:
-    def __init__(self, path, migraphx):
+    def __init__(self, path, migraphx, iron=None):
         if not path.is_file():
             raise FileNotFoundError(path)
         self.path = path
         self.migraphx = migraphx
+        self.iron = iron
         self.session = None
 
     def __call__(self, **inputs):
@@ -27,12 +28,19 @@ class Graph:
 
                 options = ort.SessionOptions()
                 options.intra_op_num_threads = torch.get_num_threads()
-                self.session = ort.InferenceSession(str(self.path), options,
-                                                    providers=["CPUExecutionProvider"])
+                def open_cpu(path, options):
+                    return ort.InferenceSession(path, options, providers=["CPUExecutionProvider"])
+
+                self.session = (self.iron.open_session(self.path, options, open_cpu)
+                                if self.iron is not None else open_cpu(str(self.path), options))
         arrays = {name: tensor.detach().float().contiguous().numpy()
                   for name, tensor in inputs.items()}
-        values = (self.session.run(arrays) if self.migraphx is not None
-                  else self.session.run(None, arrays))
+        if self.migraphx is not None:
+            values = self.session.run(arrays)
+        elif self.iron is not None:
+            values = self.iron.run(self.path.name, self.session, arrays)
+        else:
+            values = self.session.run(None, arrays)
         return tuple(torch.from_numpy(value) for value in values)
 
     def close(self):
@@ -91,9 +99,14 @@ class OnnxModel:
         self.shape = (manifest["height"], manifest["width"])
         self.frames = manifest["frames"]
         self.backend = backend
+        iron = None
+        if backend == "iron":
+            from .iron_backend import IronBackend
+
+            iron = IronBackend()
         self.migraphx = Migraphx(migraphx_bin, rocm_bin) if backend == "migraphx" else None
         try:
-            self.graphs = {name: Graph(root / f"{name}.onnx", self.migraphx)
+            self.graphs = {name: Graph(root / f"{name}.onnx", self.migraphx, iron)
                            for name in ("cradio", "moge", "rvm", "stage1", "stage2")}
             self.foundations = OnnxFoundations(self.graphs["cradio"], self.graphs["moge"],
                                                self.graphs["rvm"], manifest["rvm_dim"])

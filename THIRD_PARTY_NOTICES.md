@@ -30,6 +30,14 @@ Licensed by NVIDIA Corporation under the NVIDIA Open Model License.
 The vendored MoGe code includes DINOv2 (Meta Platforms, Inc.), licensed under
 the Apache License 2.0, also reproduced in `third_party/MoGe/LICENSE`.
 
+## MLIR-AIE
+
+`corridorkey/iron_gemm.py` adapts the [MLIR-AIE v1.4.5 whole-array matrix
+multiply example](https://github.com/Xilinx/mlir-aie/blob/v1.4.5/programming_examples/basic/matrix_multiplication/whole_array/whole_array.py)
+by Advanced Micro Devices, Inc. It uses a fixed four-column grid and waits
+for every DMA transfer. The code is under Apache 2.0 with LLVM exception.
+See [the license text](third_party/LICENSE.mlir-aie.txt).
+
 ## RVM (Recurrent Video MAE), small
 
 - Publisher: Google DeepMind
